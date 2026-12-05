@@ -1,0 +1,12 @@
+[Unit]
+Description=UGREEN front LEDs: calm static pattern
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ugreen-leds-static
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

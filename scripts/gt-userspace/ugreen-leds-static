@@ -1,0 +1,10 @@
+#!/bin/bash
+# Calm static front-panel LEDs on the UGREEN DXP4800 GT.
+# CLI: /usr/local/bin/ugreen_leds_cli, built from miskcoo/ugreen_leds_controller v0.4-beta.
+# The GT needs the smbus-block write protocol.
+export UGREEN_LEDS_WRITE_PROTOCOL=smbus-block
+C=/usr/local/bin/ugreen_leds_cli
+$C power -on -color 255 255 255 -brightness 64
+$C netdev -on -color 255 255 255 -brightness 48
+$C disk1 disk2 disk3 disk4 -on -color 255 255 255 -brightness 48
+$C disk5 disk6 disk7 disk8 -off

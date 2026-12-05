@@ -1,0 +1,261 @@
+#!/usr/bin/python3
+"""Front-panel LED monitor for the UGREEN DXP4800 GT on Proxmox.
+
+Userspace only (no kernel module, so no MOK signing under Secure Boot):
+the LED MCU blinks by itself (-blink), this daemon only switches modes when
+a state changes, so the I2C bus sees a write only on transitions.
+
+  disk1..4  bay LEDs:  off = empty bay, steady = idle, blink = I/O,
+                       dim = disk in standby (spun down)
+                       white = healthy, orange = reallocated sectors,
+                       red = SMART failed / pending or uncorrectable sectors
+  netdev              off = no link, steady = link, blink = traffic
+                      colour = link speed (10G blue, 2.5/5G cyan,
+                      1G white, 100M orange)
+  power               steady = normal, breathing = rpool/data still locked
+                      (run `unlock` after a reboot)
+
+CLI: /usr/local/bin/ugreen_leds_cli, built from miskcoo/ugreen_leds_controller
+v0.4-beta; the GT needs the smbus-block write protocol.
+"""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+CLI = "/usr/local/bin/ugreen_leds_cli"
+ENV = dict(os.environ, UGREEN_LEDS_WRITE_PROTOCOL="smbus-block")
+
+# Bay N = SATA port N of the ASM1164 controller (verified 2026-12-05).
+BAY_PATH = "/dev/disk/by-path/pci-0000:01:00.0-ata-{}"
+BAYS = 4
+NICS = ["nic0", "nic1"]  # first one with link drives the netdev LED
+
+# Colours (R, G, B) and brightness. If the LEDs turn out to be white-only,
+# the colour values simply have no visible effect.
+WHITE = (255, 255, 255)
+ORANGE = (255, 100, 0)
+RED = (255, 0, 0)
+BLUE = (0, 80, 255)
+CYAN = (0, 200, 200)
+DISK_COLOR = {"ok": WHITE, "warn": ORANGE, "bad": RED}
+NET_SPEED_COLOR = {10000: BLUE, 5000: CYAN, 2500: CYAN, 1000: WHITE}
+NET_SLOW_COLOR = ORANGE
+POWER_COLOR = WHITE
+LOCKED_COLOR = ORANGE
+BRIGHT = 64
+DIM = 6
+BLINK = (80, 80)        # ms on / ms off while active
+BREATH = (1500, 1500)   # power LED while rpool/data is locked
+
+POLL = 0.2              # seconds between activity checks
+HOLD = 1.0              # stay "active" this long after the last I/O
+STANDBY_EVERY = 20      # seconds between standby checks of idle disks
+LOCK_EVERY = 30         # seconds between rpool/data key checks
+HEALTH_EVERY = 1800     # seconds between SMART health checks (skips sleeping disks)
+
+
+def cli(*args):
+    try:
+        subprocess.run([CLI, *args], env=ENV, check=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def led_cmd(name, state, color):
+    r, g, b = (str(c) for c in color)
+    if state == "off":
+        return [name, "-off"]
+    if state == "blink":
+        return [name, "-blink", str(BLINK[0]), str(BLINK[1]), "-color", r, g, b, "-brightness", str(BRIGHT)]
+    if state == "breath":
+        return [name, "-breath", str(BREATH[0]), str(BREATH[1]), "-color", r, g, b, "-brightness", str(BRIGHT)]
+    if state == "dim":
+        return [name, "-on", "-color", r, g, b, "-brightness", str(DIM)]
+    return [name, "-on", "-color", r, g, b, "-brightness", str(BRIGHT)]
+
+
+class Led:
+    def __init__(self, name):
+        self.name = name
+        self.current = None  # (state, color) last written successfully
+
+    def set(self, state, color):
+        want = (state, color)
+        if want != self.current and cli(*led_cmd(self.name, state, color)):
+            self.current = want
+
+
+def disk_counters():
+    """{'sda': io_counter} from /proc/diskstats (reads + writes completed)."""
+    out = {}
+    with open("/proc/diskstats") as f:
+        for line in f:
+            p = line.split()
+            if len(p) > 7:
+                out[p[2]] = int(p[3]) + int(p[7])
+    return out
+
+
+def bay_device(n):
+    path = BAY_PATH.format(n)
+    return os.path.basename(os.path.realpath(path)) if os.path.exists(path) else None
+
+
+def in_standby(dev):
+    # CHECK POWER MODE does not spin the disk up.
+    try:
+        r = subprocess.run(["hdparm", "-C", f"/dev/{dev}"], capture_output=True, text=True, timeout=5)
+        return "standby" in r.stdout
+    except Exception:
+        return False
+
+
+def disk_health(dev):
+    """'ok' / 'warn' / 'bad', or None if the disk sleeps (not woken up)."""
+    try:
+        r = subprocess.run(["smartctl", "-n", "standby", "-H", "-A", f"/dev/{dev}"],
+                           capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    if r.returncode & 0b10 and "STANDBY" in r.stdout.upper():
+        return None
+    # Only the overall verdict line counts ("WHEN_FAILED" is a column header).
+    for line in r.stdout.splitlines():
+        if "overall-health" in line and "PASSED" not in line:
+            return "bad"
+    if "FAILING_NOW" in r.stdout:
+        return "bad"
+    raw = {}
+    for line in r.stdout.splitlines():
+        p = line.split()
+        if len(p) >= 10 and p[0].isdigit():
+            try:
+                raw[int(p[0])] = int(p[9])
+            except ValueError:
+                pass
+    if raw.get(197, 0) > 0 or raw.get(198, 0) > 0:
+        return "bad"
+    if raw.get(5, 0) > 0:
+        return "warn"
+    return "ok"
+
+
+def nic_speed_color(nic):
+    try:
+        speed = int(open(f"/sys/class/net/{nic}/speed").read())
+    except (OSError, ValueError):
+        return WHITE
+    return NET_SPEED_COLOR.get(speed, NET_SLOW_COLOR if speed < 1000 else WHITE)
+
+
+def nic_bytes(nic):
+    base = f"/sys/class/net/{nic}/statistics/"
+    try:
+        return int(open(base + "rx_bytes").read()) + int(open(base + "tx_bytes").read())
+    except OSError:
+        return None
+
+
+def nic_up(nic):
+    try:
+        return open(f"/sys/class/net/{nic}/operstate").read().strip() == "up"
+    except OSError:
+        return False
+
+
+def rpool_locked():
+    try:
+        r = subprocess.run(["zfs", "get", "-H", "-o", "value", "keystatus", "rpool/data"],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() == "unavailable"
+    except Exception:
+        return False
+
+
+def main():
+    disks = {n: Led(f"disk{n}") for n in range(1, BAYS + 1)}
+    for n in range(BAYS + 1, 9):
+        cli(f"disk{n}", "-off")
+    net, power = Led("netdev"), Led("power")
+
+    last_io, last_active, standby, health = {}, {}, {}, {}
+    last_net, net_active = None, 0.0
+    next_standby, next_lock, locked = 0.0, 0.0, False
+    next_health = 0.0
+
+    def stop(*_):
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+
+    while True:
+        now = time.monotonic()
+        counters = disk_counters()
+
+        if now >= next_health:
+            for n in disks:
+                dev = bay_device(n)
+                if dev:
+                    h = disk_health(dev)
+                    if h is not None:  # keep last known value while asleep
+                        health[dev] = h
+            next_health = now + HEALTH_EVERY
+
+        for n, led in disks.items():
+            dev = bay_device(n)
+            if not dev or dev not in counters:
+                led.set("off", WHITE)
+                continue
+            color = DISK_COLOR[health.get(dev, "ok")]
+            io = counters[dev]
+            if last_io.get(dev) is not None and io != last_io[dev]:
+                last_active[dev] = now
+                if standby.get(dev, True) or dev not in health:
+                    # disk just woke up (or was never checked): check it now
+                    h = disk_health(dev)
+                    if h is not None:
+                        health[dev] = h
+                standby[dev] = False
+            last_io[dev] = io
+            if now - last_active.get(dev, -1e9) < HOLD:
+                led.set("blink", color)
+            elif standby.get(dev):
+                led.set("dim", color)
+            else:
+                led.set("on", color)
+
+        if now >= next_standby:
+            for n in disks:
+                dev = bay_device(n)
+                if dev and now - last_active.get(dev, -1e9) >= HOLD:
+                    standby[dev] = in_standby(dev)
+            next_standby = now + STANDBY_EVERY
+
+        nic = next((x for x in NICS if nic_up(x)), None)
+        if nic is None:
+            net.set("off", WHITE)
+            last_net = None
+        else:
+            b = nic_bytes(nic)
+            # ignore tiny background chatter (ARP, NetBird keepalives)
+            if last_net is not None and b is not None and b - last_net > 20000 * POLL:
+                net_active = now
+            last_net = b
+            net.set("blink" if now - net_active < HOLD else "on", nic_speed_color(nic))
+
+        if now >= next_lock:
+            locked = rpool_locked()
+            next_lock = now + LOCK_EVERY
+        if locked:
+            power.set("breath", LOCKED_COLOR)
+        else:
+            power.set("on", POWER_COLOR)
+
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    main()
